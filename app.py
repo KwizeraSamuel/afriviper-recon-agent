@@ -127,14 +127,15 @@ def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     return bytes(pdf.output())
 
 # Configure Nebius Token Factory Agent
+# Configure Nebius Token Factory Agent
 nebius_model = LiteLlm(
-    model="openai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+    model="openai/zai-org/GLM-5.4",
     api_base="https://nebius.com",
     api_key=NEBIUS_KEY,
     max_tokens=4000,
-    temperature=0.2,
-    reasoning_effort="low"
+    temperature=0.2
 )
+
 
 afriviper_recon_agent = LlmAgent(
     name="afriviper_recon_consultant",
