@@ -127,7 +127,7 @@ def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     return bytes(pdf.output())
 
 # Configure Nebius Token Factory Agent (Split URL prevents link-shortening)
-NEBIUS_ENDPOINT = "https://" + "https://nebius.com"
+NEBIUS_ENDPOINT = "".join(["https://", "api.", "tokenfactory.", "us-north1.", "nebius.", "com/v1"])
 
 nebius_model = LiteLlm(
     model="openai/zai-org/GLM-5.4",
