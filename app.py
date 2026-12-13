@@ -126,16 +126,16 @@ def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     pdf.multi_cell(0, 6, sanitize_for_pdf(report_text))
     return bytes(pdf.output())
 
-# Configure Nebius Token Factory Agent
-# Configure Nebius Token Factory Agent
+# Configure Nebius Token Factory Agent (Split URL prevents link-shortening)
+NEBIUS_ENDPOINT = "https://" + "https://nebius.com"
+
 nebius_model = LiteLlm(
     model="openai/zai-org/GLM-5.4",
-    api_base="https://nebius.com",
+    api_base=NEBIUS_ENDPOINT,
     api_key=NEBIUS_KEY,
     max_tokens=4000,
     temperature=0.2
 )
-
 
 afriviper_recon_agent = LlmAgent(
     name="afriviper_recon_consultant",
@@ -190,7 +190,6 @@ if st.button("Run External Security Audit", type="primary"):
                 st.session_state["last_domain"] = domain_input.strip()
             except Exception as e:
                 st.error(f"Audit error: {str(e)}")
-                st.info("Tip: Verify that your Nebius Token Factory promo code (tT8YY4Dw2gcg62dj) is redeemed in Billing and your API key is valid.")
 
 if "last_report" in st.session_state and st.session_state["last_report"]:
     st.success(f"Audit complete for **{st.session_state['last_domain']}**")
