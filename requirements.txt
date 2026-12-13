@@ -1,7 +1,8 @@
-google-adk
-litellm
-tavily-python
-dnspython
-requests
-fpdf2
-streamlit
+streamlit>=1.40,<2
+requests>=2.32,<3
+dnspython>=2.6,<3
+fpdf2>=2.8,<3
+tavily-python>=0.5,<1
+pytest>=8,<9
+google-adk>=1,<2
+litellm>=1.60,<2
