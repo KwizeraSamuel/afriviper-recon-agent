@@ -5,7 +5,8 @@ import os
 import re
 import socket
 import ssl
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse
 
 import dns.resolver
@@ -42,23 +43,33 @@ if missing:
 
 # 2. Access control gate
 MAX_PIN_ATTEMPTS = 5
+LOCKOUT_SECONDS = 300
+
+
+@st.cache_resource
+def failed_pin_times() -> list:
+    """Shared by all sessions, so reloading the page does not reset the count."""
+    return []
+
+
 st.session_state.setdefault("authenticated", False)
-st.session_state.setdefault("pin_failures", 0)
 
 if not st.session_state["authenticated"]:
     st.title("🛡️ Afriviper Security & Recon Portal")
     st.subheader("Authorized Consultant Access Only")
-    if st.session_state["pin_failures"] >= MAX_PIN_ATTEMPTS:
-        st.error("Too many failed attempts.")
+    failures = failed_pin_times()
+    failures[:] = [t for t in failures if time.time() - t < LOCKOUT_SECONDS]
+    if len(failures) >= MAX_PIN_ATTEMPTS:
+        st.error("Too many failed attempts. Try again in 5 minutes.")
         st.stop()
     pin_attempt = st.text_input("Enter Access PIN", type="password")
     if st.button("Unlock Portal", type="primary"):
         if hmac.compare_digest(pin_attempt.encode(), PORTAL_PIN.encode()):
             st.session_state["authenticated"] = True
-            st.session_state["pin_failures"] = 0
+            failures.clear()
             st.rerun()
         else:
-            st.session_state["pin_failures"] += 1
+            failures.append(time.time())
             st.error("Invalid PIN. Access denied.")
     st.stop()
 
@@ -166,11 +177,17 @@ def inspect_dns_security(domain: str) -> dict:
         root = root_of(domain)
     except ValueError as e:
         return {"domain": domain, "error": str(e)}
-    return {
-        "domain": root,
-        "spf_record": lookup_policy(root, "v=spf1"),
-        "dmarc_record": lookup_policy(f"_dmarc.{root}", "v=dmarc1"),
-    }
+    spf = lookup_policy(root, "v=spf1")
+    dmarc = lookup_policy(f"_dmarc.{root}", "v=dmarc1")
+    report = {"domain": root, "spf_record": spf, "dmarc_record": dmarc}
+    # A record can exist and still not block spoofed mail
+    policy = re.search(r";\s*p\s*=\s*(\w+)", dmarc, re.IGNORECASE)
+    if policy:
+        report["dmarc_policy"] = policy.group(1).lower()
+        report["dmarc_enforced"] = report["dmarc_policy"] in ("quarantine", "reject")
+    if spf.startswith("v=spf1"):
+        report["spf_allows_any_sender"] = "+all" in spf.split() or "all" in spf.split()
+    return report
 
 
 # Tool 3: Passive subdomain discovery via Certificate Transparency (crt.sh)
@@ -180,22 +197,30 @@ def discover_subdomains_ct(domain: str) -> dict:
         root = root_of(domain)
     except ValueError as e:
         return {"root_domain": domain, "error": str(e)}
-    try:
-        resp = requests.get(
-            "https://crt.sh/",
-            params={"q": f"%.{root}", "output": "json"},
-            timeout=30,
-            headers=USER_AGENT,
-        )
-        resp.raise_for_status()
-        subdomains = set()
-        for item in resp.json():
-            for name in item.get("name_value", "").split("\n"):
-                name = name.strip().lower().removeprefix("*.")
-                if name.endswith("." + root) and "@" not in name:
-                    subdomains.add(name)
-    except Exception as e:
-        return {"root_domain": root, "error": f"Could not be checked, CT lookup failed: {e}"}
+    error = ""
+    for attempt in range(2):  # crt.sh often fails on the first try
+        try:
+            resp = requests.get(
+                "https://crt.sh/",
+                params={"q": f"%.{root}", "output": "json"},
+                timeout=30,
+                headers=USER_AGENT,
+            )
+            resp.raise_for_status()
+            entries = resp.json()
+            break
+        except Exception as e:
+            error = str(e)
+            if attempt == 0:
+                time.sleep(2)
+    else:
+        return {"root_domain": root, "error": f"Could not be checked, CT lookup failed: {error}"}
+    subdomains = set()
+    for item in entries:
+        for name in item.get("name_value", "").split("\n"):
+            name = name.strip().lower().removeprefix("*.")
+            if name.endswith("." + root) and "@" not in name:
+                subdomains.add(name)
     found = sorted(subdomains)
     return {"root_domain": root, "total_discovered": len(found), "sample_subdomains": found[:25]}
 
@@ -249,14 +274,20 @@ class AfriviperPDF(FPDF):
         self.line(12, self.get_y(), 198, self.get_y())
         self.set_font("Helvetica", "I", 8)
         self.set_text_color(100, 100, 100)
-        self.cell(0, 8, f"Confidential Pre-Audit Snapshot  |  Afriviper (Kampala & Global)  |  Generated {datetime.now():%Y-%m-%d}  |  Page {self.page_no()}", align="C")
+        self.cell(0, 8, f"Confidential Pre-Audit Snapshot  |  Afriviper (Kampala & Global)  |  Generated {datetime.now(timezone(timedelta(hours=3))):%Y-%m-%d}  |  Page {self.page_no()}", align="C")
 
 
 def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     pdf = AfriviperPDF(normalize_domain(domain))
     pdf.set_auto_page_break(auto=True, margin=22)
     pdf.add_page()
-    pdf.multi_cell(0, 6, sanitize_for_pdf(report_text))
+    for line in sanitize_for_pdf(report_text).split("\n"):
+        heading = re.match(r"\s*[1-5]\. [A-Z][A-Z &]{5,}", line)
+        pdf.set_font("Helvetica", "B" if heading else "", 12 if heading else 10)
+        if line.strip():
+            pdf.multi_cell(0, 6, line, new_x="LMARGIN", new_y="NEXT")
+        else:
+            pdf.ln(3)
     return bytes(pdf.output())
 
 
@@ -269,7 +300,7 @@ nebius_model = LiteLlm(
     model="openai/zai-org/GLM-5.4",
     api_base="https://api.tokenfactory.us-north1.nebius.com/v1",
     api_key=NEBIUS_KEY,
-    max_tokens=4000,
+    max_tokens=8000,
     temperature=0.2,
 )
 
