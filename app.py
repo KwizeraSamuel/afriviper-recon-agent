@@ -199,6 +199,17 @@ if not st.session_state["authenticated"]:
             """
         )
 
+        st.subheader("Lead Principal Consultant & Direct Contact")
+        st.markdown(
+            """
+- **Kwizera Samuel** - Principal Security & AI Consultant (BSc Computer Science, Makerere University)
+- **Verified Industry Credentials:** IBM Certified in Cybersecurity, Cloud Security, GRC & Data Privacy, Incident Response & Forensics; OPSWAT Critical Infrastructure Protection (ICIP)
+- **Direct Email:** [kwizersamuel1999ganza@gmail.com](mailto:kwizersamuel1999ganza@gmail.com)
+- **Phone & WhatsApp:** +256 700 492 998
+- **LinkedIn Profile:** [linkedin.com/in/kwizera-samuel-08421438a](https://www.linkedin.com/in/kwizera-samuel-08421438a)
+            """
+        )
+
     with right_col:
         with st.container(border=True):
             st.subheader("Consultant Portal Sign-In")
@@ -466,7 +477,7 @@ class AfriviperPDF(FPDF):
         self.cell(
             0,
             8,
-            f"Confidential Pre-Audit Snapshot  |  Afriviper (Kampala & Global)  |  Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d')}  |  Page {self.page_no()}",
+            f"Afriviper Security Operations  |  kwizersamuel1999ganza@gmail.com  |  +256 700 492 998  |  Page {self.page_no()}",
             align="C",
         )
 
@@ -567,7 +578,7 @@ with tab_single:
         pdf_bytes = build_pdf_bytes(st.session_state["last_domain"], st.session_state["last_report"])
         clean_name = st.session_state["last_domain"].replace(".", "_")
         st.download_button(
-            label="Download Branded Executive PDF Report",
+            label="📄 Download Branded Executive PDF Report",
             data=pdf_bytes,
             file_name=f"Afriviper_Security_Snapshot_{clean_name}.pdf",
             mime="application/pdf",
@@ -610,7 +621,7 @@ with tab_batch:
                 st.markdown(f"**{dom}** — Audit Ready")
             with c2:
                 st.download_button(
-                    label=f"Download {clean_name}.pdf",
+                    label=f"📄 Download {clean_name}.pdf",
                     data=pdf_data,
                     file_name=f"Afriviper_Security_Snapshot_{clean_name}.pdf",
                     mime="application/pdf",
