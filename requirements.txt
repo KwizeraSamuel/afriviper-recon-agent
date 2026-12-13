@@ -1,0 +1,7 @@
+google-adk
+litellm
+tavily-python
+dnspython
+requests
+fpdf2
+streamlit
