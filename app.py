@@ -369,7 +369,43 @@ def control_table(findings: list, passed: list, unknown: list) -> list:
     return rows
 
 
-def run_checks(domain: str, search_mentions: bool = True) -> dict:
+# Section numbers were checked in December 2026. Re-check them when a law is amended.
+LAWS = {
+    "ug": ("Uganda", "Uganda's Data Protection and Privacy Act, 2019 requires appropriate security measures for "
+           "personal data (section 20) and notification of data security breaches (section 23)."),
+    "ke": ("Kenya", "Kenya's Data Protection Act, 2019 requires data protection by design with appropriate "
+           "technical and organisational measures (section 41), and notification of qualifying breaches to the "
+           "Data Commissioner within 72 hours (section 43)."),
+    "rw": ("Rwanda", "Rwanda's Law No. 058/2021 on personal data and privacy requires reasonable technical security "
+           "measures (article 47) and breach notification to the National Cyber Security Authority within 48 hours "
+           "(article 43)."),
+    "tz": ("Tanzania", "Tanzania's Personal Data Protection Act, 2022 expects security safeguards for personal data "
+           "and requires security breaches to be reported to the Personal Data Protection Commission without undue "
+           "delay (section 27(5))."),
+    "ng": ("Nigeria", "Nigeria's Data Protection Act, 2023 requires appropriate security measures (section 39) and "
+           "reporting of qualifying breaches to the Commission within 72 hours (section 40)."),
+    "za": ("South Africa", "South Africa's Protection of Personal Information Act requires appropriate security "
+           "safeguards (section 19) and notification of security compromises (section 22)."),
+    "uk": ("United Kingdom", "UK GDPR requires security appropriate to the risk (Article 32) and notification of "
+           "qualifying breaches to the Information Commissioner (Article 33)."),
+    "eu": ("European Union", "EU GDPR requires security appropriate to the risk (Article 32) and notification of "
+           "qualifying breaches to the supervisory authority (Article 33)."),
+    "other": ("Other or not known", "The data protection law that applies depends on where the organisation and "
+              "the people whose data it holds are located. Confirm this with the organisation."),
+}
+EU_ENDINGS = {"at", "be", "bg", "cy", "cz", "de", "dk", "ee", "es", "eu", "fi", "fr", "gr", "hr", "hu", "ie",
+              "it", "lt", "lu", "lv", "mt", "nl", "pl", "pt", "ro", "se", "si", "sk"}
+
+
+def law_for(host: str) -> str:
+    """A first guess from the domain ending. The consultant can override it."""
+    ending = host.rsplit(".", 1)[-1]
+    if ending in EU_ENDINGS:
+        return "eu"
+    return ending if ending in LAWS else "other"
+
+
+def run_checks(domain: str, search_mentions: bool = True, country: str = "") -> dict:
     host = normalize_domain(domain)
     findings, passed, unknown = [], [], []
     try:
@@ -403,7 +439,7 @@ def run_checks(domain: str, search_mentions: bool = True) -> dict:
     rows = control_table(findings, passed, unknown)
     logging.warning("Scan: %s score=%s", host, score)
     return {
-        "domain": host, "date": datetime.now(timezone.utc).strftime("%d %B %Y"),
+        "domain": host, "law": country or law_for(host), "date": datetime.now(timezone.utc).strftime("%d %B %Y"),
         "score": score, "grade": grade, "rating": rating, "rows": rows, "findings": findings, "passed": passed,
         "unknown": unknown, "subdomains": subdomains, "mentions": public_mentions(host) if search_mentions else [],
     }
@@ -470,8 +506,8 @@ def write_summary(report: dict):
         return template_summary(report), f"AI summary unavailable ({type(e).__name__}), standard summary used."
 
 
-def audit(domain: str) -> dict:
-    report = run_checks(domain)
+def audit(domain: str, country: str = "") -> dict:
+    report = run_checks(domain, country=country)
     report["summary"], report["note"] = write_summary(report)
     return report
 
@@ -665,10 +701,8 @@ def build_pdf(report: dict) -> bytes:
         pdf.para(", ".join(subs["names"]), 9, color=MUTED)
 
     pdf.heading("Data protection context")
-    pdf.para("Uganda's Data Protection and Privacy Act, 2019 requires appropriate security measures for "
-             "personal data (section 20) and notification of data security breaches (section 23). The "
-             "issues above are technical indicators to review. They do not establish that the Act has been "
-             "breached and are not legal advice.", 9)
+    pdf.para(f"{LAWS[report['law']][1]} The issues above are technical indicators to review. They do not "
+             "establish that any law has been broken and are not legal advice.", 9)
     pdf.heading("Scope and limits")
     pdf.para("This is a point-in-time review of public DNS records, a TLS handshake, HTTP response headers "
              "and public sources. No exploitation, login attempts or port scanning were performed. DKIM, "
@@ -865,7 +899,7 @@ PILLARS = (
     ("🔒 Website Hardening", "TLS certificate, HTTPS redirect, browser security headers and server version disclosure."),
     ("📧 Email Anti-Spoofing", "SPF and DMARC policies that decide whether others can fake your email."),
     ("🌐 Public Footprint", "Subdomains in public certificate logs and public mentions for an analyst to verify."),
-    ("⚖️ Compliance Context", "Findings referenced to ISO/IEC 27001 and CIS Controls, with Uganda's Data Protection Act."),
+    ("⚖️ Compliance Context", "Findings referenced to ISO/IEC 27001 and CIS Controls, with a note on the relevant data protection law."),
 )
 
 
@@ -977,6 +1011,9 @@ def review_tab():
         st.code(PERMISSION_REQUEST, language=None, wrap_lines=True)
     with st.form("scan"):
         raw = st.text_area("Domains to review, one per line (up to 10)", placeholder="company.co.ug")
+        country = st.selectbox(
+            "Client's country (for the data protection note)", [""] + list(LAWS),
+            format_func=lambda c: LAWS[c][0] if c else "Guess from the domain ending")
         allowed = st.checkbox("I have permission to review these domains.")
         go = st.form_submit_button("Run review", type="primary")
 
@@ -994,7 +1031,7 @@ def review_tab():
             for i, domain in enumerate(domains):
                 bar.progress(i / len(domains), text=f"Reviewing {domain}")
                 try:
-                    report = audit(domain)
+                    report = audit(domain, country)
                     st.session_state["reports"][report["domain"]] = report
                 except (ValueError, OSError) as e:
                     st.error(str(e))
