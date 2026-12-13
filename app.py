@@ -9,6 +9,7 @@ import asyncio
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -25,7 +26,8 @@ from fpdf.fonts import FontFace
 from tavily import TavilyClient
 
 st.set_page_config(
-    page_title="Afriviper | External Security Review",
+    page_title="Afriviper Cybersecurity & AI Solutions | Recon Portal",
+    page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -45,7 +47,10 @@ TAVILY_KEY = get_secret("TAVILY_API_KEY")
 PORTAL_PIN = get_secret("PORTAL_PIN")
 NEBIUS_BASE = get_secret("NEBIUS_API_BASE", "https://api.tokenfactory.us-north1.nebius.com/v1")
 NEBIUS_MODEL = get_secret("NEBIUS_MODEL", "zai-org/GLM-5.4")
-CONTACT = " | ".join(v for v in (get_secret("CONTACT_EMAIL"), get_secret("CONTACT_PHONE")) if v)
+EMAIL = get_secret("CONTACT_EMAIL", "kwizersamuel1999ganza@gmail.com")
+PHONE = get_secret("CONTACT_PHONE", "+256 700 492 998")
+LINKEDIN = "https://www.linkedin.com/in/kwizera-samuel-08421438a"
+CONTACT = f"{EMAIL}  |  {PHONE}"
 
 USER_AGENT = {"User-Agent": "Afriviper-Posture-Check/2.0"}
 DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
@@ -318,14 +323,45 @@ def public_mentions(host: str) -> list:
     ]
 
 
-def rate(score: int) -> str:
-    if score >= 85:
-        return "Low risk"
-    if score >= 70:
-        return "Moderate risk"
-    if score >= 50:
-        return "High risk"
-    return "Critical risk"
+def rate(score: int):
+    """Letter grade and risk rating."""
+    for floor, grade, risk in ((90, "A", "LOW"), (80, "B", "LOW-MODERATE"), (65, "C", "MODERATE"), (50, "D", "HIGH")):
+        if score >= floor:
+            return grade, risk
+    return "F", "CRITICAL"
+
+
+CONTROLS = (
+    # name, words found in finding titles, in passed lines, in not-checked lines
+    ("SSL / TLS encryption", ("TLS certificate",), ("TLS certificate",), ("TLS certificate", "Website checks")),
+    ("HTTPS redirect", ("without encryption",), ("redirected to HTTPS",), ("redirect", "Website checks")),
+    ("HTTP security headers", ("is missing", "Clickjacking"), (" is set",), ("Security headers", "Website checks")),
+    ("Server fingerprinting", ("software version",), (), ("Security headers", "Website checks")),
+    ("SPF sender policy", ("SPF",), ("SPF",), ("SPF:",)),
+    ("DMARC anti-spoofing", ("DMARC",), ("DMARC",), ("DMARC:",)),
+)
+
+
+def control_table(findings: list, passed: list, unknown: list) -> list:
+    """One row per control. A check that did not run is never shown as a pass."""
+    rows = []
+    for name, in_title, in_passed, in_unknown in CONTROLS:
+        hits = [f for f in findings if any(w in f["title"] for w in in_title)]
+        if hits:
+            worst = min(hits, key=lambda f: SEVERITY_ORDER[f["severity"]])
+            status = {"Critical": "CRITICAL", "High": "HIGH"}.get(worst["severity"], "WARNING")
+            note = worst["title"] if len(hits) == 1 else f"{len(hits)} headers missing"
+            impact = f"-{sum(f['points'] for f in hits)}"
+        elif any(w in u for u in unknown for w in in_unknown):
+            status, note, impact = "NOT CHECKED", "Could not be checked", "-"
+        else:
+            notes = [p for p in passed if any(w in p for w in in_passed)]
+            status, impact = "PASS", "0"
+            note = notes[0].split(":")[0] if notes else "No version disclosed"
+            if name == "HTTP security headers":
+                note = "All checked headers are set"
+        rows.append((name, status, note, impact))
+    return rows
 
 
 def run_checks(domain: str) -> dict:
@@ -356,10 +392,14 @@ def run_checks(domain: str) -> dict:
     if subdomains["source"] is None:
         unknown.append("Subdomain discovery: both public sources were unavailable")
     # A finding-free result is not a clean bill of health if checks did not run.
-    rating = "Incomplete" if unknown and score >= 85 else rate(score)
+    grade, rating = rate(score)
+    if unknown and score >= 80:
+        grade, rating = "-", "INCOMPLETE"
+    rows = control_table(findings, passed, unknown)
+    logging.warning("Scan: %s score=%s", host, score)
     return {
         "domain": host, "date": datetime.now(timezone.utc).strftime("%d %B %Y"),
-        "score": score, "rating": rating, "findings": findings, "passed": passed,
+        "score": score, "grade": grade, "rating": rating, "rows": rows, "findings": findings, "passed": passed,
         "unknown": unknown, "subdomains": subdomains, "mentions": public_mentions(host),
     }
 
@@ -372,7 +412,7 @@ def template_summary(report: dict) -> str:
     else:
         top = "; ".join(f["title"] for f in report["findings"][:3])
         text = (f"We identified {n} issue(s) on {report['domain']}, scoring {report['score']}/100 "
-                f"({report['rating'].lower()}). The most important: {top}.")
+                f"({report['rating'].lower()} risk). The most important: {top}.")
     if report["unknown"]:
         text += f" {len(report['unknown'])} check(s) could not be completed, so this view is partial."
     return text
@@ -409,7 +449,7 @@ async def ask_agent(prompt: str) -> str:
 
 
 def write_summary(report: dict):
-    facts = {k: report[k] for k in ("domain", "score", "rating", "unknown")}
+    facts = {k: report[k] for k in ("domain", "score", "grade", "rating", "unknown")}
     facts["findings"] = [{k: f[k] for k in ("severity", "title", "impact", "fix")} for f in report["findings"]]
     try:
         text = asyncio.run(ask_agent(json.dumps(facts)))
@@ -436,7 +476,11 @@ def latin(text) -> str:
     return str(text).encode("latin-1", "replace").decode("latin-1")
 
 
-INK, MUTED, ACCENT = (17, 34, 28), (95, 105, 100), (20, 110, 80)
+INK, MUTED, ACCENT = (15, 23, 42), (90, 100, 115), (4, 120, 87)
+STATUS_COLOURS = {"PASS": (22, 128, 61), "WARNING": (180, 95, 6), "HIGH": (194, 65, 12),
+                  "CRITICAL": (185, 28, 28), "NOT CHECKED": (100, 116, 139)}
+RISK_COLOURS = {"LOW": "PASS", "LOW-MODERATE": "PASS", "MODERATE": "WARNING", "HIGH": "HIGH",
+                "CRITICAL": "CRITICAL", "INCOMPLETE": "NOT CHECKED"}
 
 
 class Report(FPDF):
@@ -447,24 +491,21 @@ class Report(FPDF):
         self.set_margins(16, 14, 16)
 
     def header(self):
-        self.set_font("Times", "B", 15)
-        self.set_text_color(*INK)
-        self.cell(0, 8, "AFRIVIPER", new_x="LMARGIN", new_y="NEXT")
-        self.set_font("Helvetica", "", 8)
-        self.set_text_color(*MUTED)
-        self.cell(0, 4, latin(f"External security review | {self.domain} | Confidential"),
-                  new_x="LMARGIN", new_y="NEXT")
-        self.set_draw_color(*ACCENT)
-        self.set_line_width(0.8)
-        self.line(16, self.get_y() + 2, 194, self.get_y() + 2)
-        self.set_line_width(0.2)
-        self.ln(7)
+        self.set_fill_color(15, 23, 42)
+        self.rect(0, 0, 210, 30, "F")
+        self.set_text_color(255, 255, 255)
+        self.set_font("Helvetica", "B", 15)
+        self.set_xy(16, 8)
+        self.cell(0, 8, "AFRIVIPER CYBERSECURITY & AI SOLUTIONS", new_x="LMARGIN", new_y="NEXT")
+        self.set_font("Helvetica", "", 8.5)
+        self.cell(0, 5, latin(f"We Build Intelligent Systems. We Make Them Bulletproof.  |  Target: {self.domain}"))
+        self.set_y(36)
 
     def footer(self):
         self.set_y(-14)
         self.set_font("Helvetica", "", 8)
         self.set_text_color(*MUTED)
-        self.cell(0, 6, latin(f"{CONTACT or 'Afriviper, Kampala'} | Page {self.page_no()} of {{nb}}"), align="C")
+        self.cell(0, 6, latin(f"Afriviper Security Operations  |  {CONTACT}  |  Page {self.page_no()} of {{nb}}"), align="C")
 
     def heading(self, text):
         if self.get_y() > 250:
@@ -484,8 +525,43 @@ class Report(FPDF):
 def build_pdf(report: dict) -> bytes:
     pdf = Report(report["domain"])
     pdf.add_page()
-    pdf.para(report["date"], 9, color=MUTED)
-    pdf.para(f"Posture score: {report['score']}/100 ({report['rating']})", 16, "B")
+    top = pdf.get_y()
+    pdf.set_fill_color(241, 245, 249)
+    pdf.rect(16, top, 178, 18, "F")
+    pdf.set_text_color(*INK)
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_xy(19, top + 3)
+    pdf.cell(110, 6, f"EXTERNAL POSTURE SCORE: {report['score']} / 100  (GRADE {report['grade']})")
+    pdf.set_font("Helvetica", "", 8)
+    pdf.set_text_color(*MUTED)
+    pdf.set_xy(19, top + 10)
+    pdf.cell(110, 5, f"Assessed {report['date']}")
+    pdf.set_fill_color(*STATUS_COLOURS[RISK_COLOURS[report["rating"]]])
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_xy(138, top + 3.5)
+    pdf.cell(53, 11, f"RISK: {report['rating']}", align="C", fill=True)
+    pdf.set_xy(16, top + 23)
+
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.set_fill_color(30, 41, 59)
+    for width, label in ((48, "Control"), (28, "Status"), (86, "Finding"), (16, "Points")):
+        pdf.cell(width, 7, label, border=1, fill=True, align="C")
+    pdf.ln()
+    for name, status, note, impact in report["rows"]:
+        pdf.set_font("Helvetica", "", 8)
+        pdf.set_text_color(*INK)
+        pdf.cell(48, 6.5, name, border=1)
+        pdf.set_fill_color(*STATUS_COLOURS[status])
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 7.5)
+        pdf.cell(28, 6.5, status, border=1, align="C", fill=True)
+        pdf.set_font("Helvetica", "", 8)
+        pdf.set_text_color(*INK)
+        pdf.cell(86, 6.5, latin(note)[:58], border=1)
+        pdf.cell(16, 6.5, impact, border=1, align="C")
+        pdf.ln()
+    pdf.ln(2)
     pdf.heading("Management summary")
     pdf.para(report["summary"])
 
@@ -493,6 +569,7 @@ def build_pdf(report: dict) -> bytes:
         pdf.heading("Action plan")
         pdf.set_font("Helvetica", "", 9)
         pdf.set_text_color(*INK)
+        pdf.set_fill_color(255, 255, 255)
         with pdf.table(col_widths=(12, 20, 68), text_align="LEFT", line_height=5,
                        headings_style=FontFace(emphasis="BOLD", fill_color=(232, 240, 236))) as table:
             table.row(["Priority", "Severity", "Issue"])
@@ -541,19 +618,32 @@ def build_pdf(report: dict) -> bytes:
 st.markdown(
     """
     <style>
-    .masthead { border-top: 6px solid #146e50; padding: 1.4rem 0 0.6rem; }
-    .masthead h1 { font-family: Georgia, serif; font-size: 2.6rem; margin: 0; padding: 0; }
-    .masthead p { font-size: 1.1rem; max-width: 46rem; margin: 0.5rem 0 0; opacity: 0.85; }
-    button[kind^="primary"] { background: #146e50 !important; border-color: #146e50 !important; color: #fff !important; }
+    .hero-box { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 2.2rem 2.5rem;
+                border-radius: 12px; border-left: 6px solid #10b981; margin-bottom: 1.5rem; }
+    .hero-title { font-size: 2.1rem; font-weight: 800; color: #ffffff; margin-bottom: 0.3rem; }
+    .hero-tagline { font-size: 1.05rem; color: #34d399; font-weight: 600; margin-bottom: 0.8rem; }
+    .hero-desc { font-size: 0.98rem; color: #cbd5e1; line-height: 1.6; }
+    .pillar-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1.2rem;
+                   height: 100%; }
+    .pillar-card h4 { margin-top: 0; color: #0f172a; font-size: 1.05rem; }
+    .pillar-card p { font-size: 0.9rem; color: #475569; margin-bottom: 0; }
+    button[kind^="primary"] { background: #047857 !important; border-color: #047857 !important; color: #fff !important; }
     </style>
-    <div class="masthead">
-      <h1>Afriviper</h1>
-      <p>We check what the public internet can see about your organisation: your website's
-      encryption and browser protections, whether others can fake your email, and which of
-      your systems are listed publicly.</p>
+    <div class="hero-box">
+      <div class="hero-title">🛡️ AFRIVIPER CYBERSECURITY & AI SOLUTIONS</div>
+      <div class="hero-tagline">We Build Intelligent Systems. We Make Them Bulletproof.</div>
+      <div class="hero-desc">External attack surface reviews, email anti-spoofing checks and plain-language
+      compliance context for organisations across East Africa and beyond.</div>
     </div>
     """,
     unsafe_allow_html=True,
+)
+
+PILLARS = (
+    ("🔒 Website Hardening", "TLS certificate, HTTPS redirect, browser security headers and server version disclosure."),
+    ("📧 Email Anti-Spoofing", "SPF and DMARC policies that decide whether others can fake your email."),
+    ("🌐 Public Footprint", "Subdomains in public certificate logs and public mentions for an analyst to verify."),
+    ("⚖️ Compliance Context", "Findings referenced to ISO/IEC 27001 and CIS Controls, with Uganda's Data Protection Act."),
 )
 
 
@@ -564,51 +654,61 @@ def failed_pin_times() -> list:
 
 
 def sign_in_page():
+    st.subheader("What We Assess")
+    for column, (title, text) in zip(st.columns(4), PILLARS):
+        column.markdown(f'<div class="pillar-card"><h4>{title}</h4><p>{text}</p></div>', unsafe_allow_html=True)
     st.divider()
     about, login = st.columns([3, 2], gap="large")
     with about:
-        st.subheader("What you receive")
+        st.subheader("Engagement & Governance Standards")
         st.markdown(
-            "- A score with the reasons behind it\n"
-            "- Each issue with its evidence and how to fix it\n"
-            "- A prioritised action plan in a PDF your managers can read\n"
-            "- A clear list of anything that could not be checked"
+            "- **Passive and non-intrusive:** public DNS records, a TLS handshake, ordinary web requests and "
+            "public sources. No logins, exploitation or port scanning.\n"
+            "- **Clear scoring:** a 0-100 score and grade, with every deduction explained.\n"
+            "- **Boardroom-ready PDF:** P1 (0-7 days), P2 (1-4 weeks) and P3 (1-3 months) actions.\n"
+            "- **Based in Kampala, Uganda:** for banks, fintechs, SACCOs, healthcare providers and remote teams."
         )
-        st.subheader("How we work")
+        st.subheader("Lead Principal Consultant & Direct Contact")
         st.markdown(
-            "The review is passive. It reads public records and makes ordinary web requests. "
-            "It does not log in, exploit anything or scan ports, and it is not a penetration test."
+            "- **Kwizera Samuel**, Principal Security & AI Consultant (BSc Computer Science, Makerere University)\n"
+            "- **Credentials:** IBM Certified in Cybersecurity, Cloud Security, GRC & Data Privacy, Incident "
+            "Response & Forensics; OPSWAT Critical Infrastructure Protection (ICIP)\n"
+            f"- **Email:** [{EMAIL}](mailto:{EMAIL})\n"
+            f"- **Phone & WhatsApp:** {PHONE}\n"
+            f"- **LinkedIn:** [Kwizera Samuel]({LINKEDIN})"
         )
-        st.caption(f"Kampala, Uganda. {CONTACT}")
     with login:
         with st.form("sign_in"):
-            st.subheader("Consultant sign-in")
-            pin = st.text_input("Access PIN", type="password")
-            submitted = st.form_submit_button("Sign in", type="primary")
+            st.subheader("🔐 Consultant Sign-In")
+            st.caption("Authorised Afriviper analysts only. Scans are logged.")
+            pin = st.text_input("Consultant Access PIN", type="password")
+            submitted = st.form_submit_button("Unlock Recon Workspace", type="primary")
         if submitted:
             failures = failed_pin_times()
             failures[:] = [t for t in failures if time.time() - t < 300]
             if len(failures) >= 5:
-                st.error("Too many failed attempts. Try again in a few minutes.")
+                st.error("Too many failed attempts. Portal locked for 5 minutes.")
             elif hmac.compare_digest(pin.encode(), PORTAL_PIN.encode()):
                 st.session_state["authenticated"] = True
                 st.rerun()
             else:
                 failures.append(time.time())
-                st.error("Incorrect PIN.")
+                st.error("Invalid PIN. Access denied.")
 
 
 def show_report(report: dict, key: str):
     a, b, c = st.columns(3)
     a.metric("Posture score", f"{report['score']}/100")
-    b.metric("Rating", report["rating"])
-    c.metric("Issues found", len(report["findings"]))
+    b.metric("Security grade", report["grade"])
+    c.metric("Risk rating", report["rating"].title())
     if report["note"]:
         st.info(report["note"])
     st.text_area("Management summary", report["summary"], height=190, disabled=True, key=f"sum_{key}")
     st.download_button("Download PDF report", build_pdf(report),
                        file_name=f"Afriviper_{report['domain'].replace('.', '_')}.pdf",
                        mime="application/pdf", type="primary", key=f"pdf_{key}")
+    st.dataframe([dict(zip(("Control", "Status", "Finding", "Points"), row)) for row in report["rows"]],
+                 hide_index=True, width="stretch")
     if report["findings"]:
         st.dataframe(
             [{"Priority": PRIORITY[f["severity"]], "Severity": f["severity"], "Issue": f["title"],
@@ -626,7 +726,7 @@ def show_report(report: dict, key: str):
 
 def workspace():
     _, right = st.columns([6, 1])
-    if right.button("Sign out"):
+    if right.button("🔒 Lock Portal"):
         st.session_state.clear()
         st.rerun()
     st.session_state.setdefault("reports", {})
