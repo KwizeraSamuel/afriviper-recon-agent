@@ -539,10 +539,12 @@ async def run_audit(target_domain: str) -> str:
     async for event in runner.run_async(user_id="afriviper_web", session_id=session.id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:
             full_text = "\n".join(part.text for part in event.content.parts if getattr(part, "text", None))
-            full_text = re.sub(r"<thought>.*?</thought>", "", full_text, flags=re.DOTALL).strip()
+            full_text = re.sub(r"<(?:think|thought)>.*?</(?:think|thought)>", "", full_text, flags=re.DOTALL).strip()
             marker = "1. EXECUTIVE SUMMARY"
-            final_report = full_text[full_text.index(marker) :].strip() if marker in full_text else full_text
+            idx = full_text.rfind(marker)
+            final_report = full_text[idx:].strip() if idx != -1 else full_text
     return final_report
+
 
 
 # ---------------------------------------------------------------------------
