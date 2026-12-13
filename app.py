@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import socket
+from security_hardening import (normalize_domain, assert_public_host, safe_get, make_password_hash, verify_password, ownership_code as secure_ownership_code)
 import ssl
 import time
 from datetime import datetime, timezone
@@ -47,7 +48,9 @@ def get_secret(name: str, default: str = "") -> str:
 
 NEBIUS_KEY = get_secret("NEBIUS_API_KEY")
 TAVILY_KEY = get_secret("TAVILY_API_KEY")
-PORTAL_PIN = get_secret("PORTAL_PIN")
+PORTAL_PIN_HASH = get_secret("PORTAL_PIN_HASH")
+PORTAL_PIN_LEGACY = get_secret("PORTAL_PIN")
+DOMAIN_VERIFICATION_SECRET = get_secret("DOMAIN_VERIFICATION_SECRET")
 NEBIUS_BASE = get_secret("NEBIUS_API_BASE", "https://api.tokenfactory.us-north1.nebius.com/v1")
 NEBIUS_MODEL = get_secret("NEBIUS_MODEL", "zai-org/GLM-5.4")
 EMAIL = get_secret("CONTACT_EMAIL", "kwizersamuel1999ganza@gmail.com")
@@ -66,38 +69,7 @@ PRIORITY = {"Critical": "P1", "High": "P1", "Medium": "P2", "Low": "P3"}
 
 
 # ---------------------------------------------------------------- input safety
-def normalize_domain(value: str) -> str:
-    value = value.strip().lower()
-    if "://" not in value:
-        value = "https://" + value
-    host = (urlparse(value).hostname or "").rstrip(".")
-    if not DOMAIN_RE.match(host):
-        raise ValueError(f"Not a valid domain name: {host or value}")
-    return host
-
-
-def assert_public_host(host: str) -> None:
-    """Refuse internal addresses, so the scanner cannot be aimed at private networks."""
-    for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP):
-        if not ipaddress.ip_address(info[4][0]).is_global:
-            raise ValueError(f"{host} resolves to a non-public address")
-
-
-def safe_get(url: str, max_redirects: int = 5) -> requests.Response:
-    """GET that re-checks every redirect hop and never downloads the body."""
-    for _ in range(max_redirects + 1):
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("Unsupported redirect")
-        assert_public_host(parsed.hostname)
-        resp = requests.get(url, timeout=8, headers=USER_AGENT, allow_redirects=False, stream=True)
-        resp.close()
-        if not resp.is_redirect:
-            return resp
-        url = urljoin(url, resp.headers["Location"])
-    raise ValueError("Too many redirects")
-
-
+# Domain validation and outbound HTTP protections live in security_hardening.py.
 def parent_domains(host: str) -> list:
     """The host and its parents, stopping before a public suffix such as co.ug."""
     labels = host.split(".")
@@ -147,17 +119,19 @@ def check_web(host: str):
     findings, passed, unknown = [], [], []
     try:
         plain = safe_get(f"http://{host}")
-        if plain.url.startswith("https://"):
+        plain_url, plain_status = plain.url, plain.status_code
+        plain.close()
+        if plain_url.startswith("https://"):
             passed.append("HTTP requests are redirected to HTTPS")
-        elif plain.status_code < 400:
+        elif plain_status < 400:
             findings.append(finding(
                 "Medium", 10, "Website is served without encryption over HTTP",
-                f"HTTP {plain.status_code} with no redirect to HTTPS",
+                f"HTTP {plain_status} with no redirect to HTTPS",
                 "Traffic can be read or altered on shared networks.",
                 "Permanently redirect all HTTP requests to HTTPS.", "ISO 27001 A.8.24",
             ))
         else:
-            unknown.append(f"HTTP to HTTPS redirect: server answered {plain.status_code}")
+            unknown.append(f"HTTP to HTTPS redirect: server answered {plain_status}")
     except requests.ConnectionError:
         unknown.append("HTTP to HTTPS redirect: no connection on port 80")
     except (requests.RequestException, ValueError, OSError) as e:
@@ -165,29 +139,31 @@ def check_web(host: str):
 
     try:
         resp = safe_get(f"https://{host}")
-        if resp.status_code >= 400:
-            unknown.append(f"Security headers: server answered {resp.status_code}, possibly blocking automated checks")
+        response_status, response_url = resp.status_code, resp.url
+        headers = dict(resp.headers)
+        resp.close()
+        if response_status >= 400:
+            unknown.append(f"Security headers: server answered {response_status}, possibly blocking automated checks")
             return findings, passed, unknown
     except (requests.RequestException, ValueError, OSError) as e:
         unknown.append(f"Security headers: {e}")
         return findings, passed, unknown
 
-    headers = resp.headers
     csp = headers.get("Content-Security-Policy", "")
     rules = [
-        ("Strict-Transport-Security", "strict-transport-security" in headers, "Medium", 8,
+        ("Strict-Transport-Security", bool(re.search(r"(?:^|;)\s*max-age\s*=\s*[1-9]\d*", headers.get("Strict-Transport-Security", ""), re.I)), "Medium", 8,
          "Browsers are not told to insist on HTTPS, so a visit can be intercepted before the redirect.",
          "Add Strict-Transport-Security: max-age=31536000 after confirming HTTPS works everywhere."),
         ("Content-Security-Policy", bool(csp), "Medium", 8,
          "Injected scripts face no browser-side restriction.",
          "Deploy in report-only mode first, review violations, then enforce."),
-        ("Clickjacking protection", "x-frame-options" in headers or "frame-ancestors" in csp, "Medium", 5,
+        ("Clickjacking protection", "x-frame-options" in headers or "frame-ancestors" in csp.lower(), "Medium", 5,
          "Other sites can frame your pages and trick users into clicking.",
          "Set CSP frame-ancestors 'self' or X-Frame-Options: SAMEORIGIN."),
-        ("X-Content-Type-Options", "x-content-type-options" in headers, "Low", 3,
+        ("X-Content-Type-Options", headers.get("X-Content-Type-Options", "").strip().lower() == "nosniff", "Low", 3,
          "Browsers may guess file types and run content unexpectedly.",
          "Add X-Content-Type-Options: nosniff."),
-        ("Referrer-Policy", "referrer-policy" in headers, "Low", 2,
+        ("Referrer-Policy", headers.get("Referrer-Policy", "").strip().lower() in {"no-referrer", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "origin", "origin-when-cross-origin", "no-referrer-when-downgrade", "unsafe-url"}, "Low", 2,
          "Page addresses may be shared with third-party sites.",
          "Add Referrer-Policy: strict-origin-when-cross-origin."),
     ]
@@ -196,7 +172,7 @@ def check_web(host: str):
             passed.append(f"{name} is set")
         else:
             findings.append(finding(
-                severity, points, f"{name} is missing", f"Not present in the response from {resp.url}",
+                severity, points, f"{name} is missing", f"Not present in the response from {response_url}",
                 impact, fix, "CIS Control 4",
             ))
 
@@ -262,6 +238,12 @@ def check_email(host: str):
             tags[key.strip().lower()] = value.strip().lower()
         # A subdomain inherits the parent's sp= policy when one is given.
         policy = (tags.get("sp") if found_at != mail_domain else None) or tags.get("p")
+        pct_raw = tags.get("pct", "100")
+        try:
+            pct = int(pct_raw)
+        except (TypeError, ValueError):
+            pct = -1
+        enforcement_active = policy in ("quarantine", "reject") and 1 <= pct <= 100
         if not record:
             findings.append(finding(
                 "High", 20, "No DMARC record", f"No DMARC policy found for {mail_domain}",
@@ -269,8 +251,8 @@ def check_email(host: str):
                 "Start with p=none and a rua= reporting address, then move to quarantine and reject.",
                 "CIS Control 9",
             ))
-        elif policy in ("quarantine", "reject"):
-            passed.append(f"DMARC is enforced (p={policy})")
+        elif enforcement_active:
+            passed.append(f"DMARC is enforced (p={policy}, pct={pct})")
         else:
             findings.append(finding(
                 "Medium", 10, "DMARC does not block spoofed email", record[:150],
@@ -316,6 +298,8 @@ def discover_subdomains(host: str) -> dict:
 def public_mentions(host: str) -> list:
     """Search results for the analyst to verify. They never affect findings or score."""
     root = host.removeprefix("www.")
+    if not TAVILY_KEY:
+        return []
     try:
         result = TavilyClient(api_key=TAVILY_KEY).search(
             query=f'"{root}" data breach OR vulnerability OR incident', search_depth="basic", max_results=5)
@@ -741,9 +725,8 @@ def allow_public_scan() -> bool:
 
 
 def ownership_code(domain: str, email: str) -> str:
-    """The same visitor and domain always get the same code, and it cannot be guessed."""
-    digest = hmac.new(NEBIUS_KEY.encode(), f"{domain}|{email.lower()}".encode(), hashlib.sha256)
-    return "afriviper-verify=" + digest.hexdigest()[:24]
+    """Use a dedicated secret, never the AI provider API key."""
+    return secure_ownership_code(domain, email, DOMAIN_VERIFICATION_SECRET)
 
 
 def owns_domain(domain: str, email: str) -> bool:
@@ -924,8 +907,13 @@ def sign_in_page():
             failures[:] = [t for t in failures if time.time() - t < 300]
             if len(failures) >= 5:
                 st.error("Too many failed attempts. Portal locked for 5 minutes.")
-            elif hmac.compare_digest(pin.encode(), PORTAL_PIN.encode()):
+            elif (
+                (PORTAL_PIN_HASH and verify_password(pin, PORTAL_PIN_HASH))
+                or (not PORTAL_PIN_HASH and PORTAL_PIN_LEGACY
+                    and hmac.compare_digest(pin.encode(), PORTAL_PIN_LEGACY.encode()))
+            ):
                 st.session_state["authenticated"] = True
+                st.session_state["authenticated_at"] = time.time()
                 st.rerun()
             else:
                 failures.append(time.time())
@@ -1045,11 +1033,11 @@ def review_tab():
                 outreach_section(report, domain)
 
 
-missing = [n for n, v in (("NEBIUS_API_KEY", NEBIUS_KEY), ("TAVILY_API_KEY", TAVILY_KEY),
-                          ("PORTAL_PIN", PORTAL_PIN)) if not v]
-if missing:
-    st.error(f"Missing configuration: {', '.join(missing)}. Add it under Settings, then Secrets.")
+if not (PORTAL_PIN_HASH or PORTAL_PIN_LEGACY):
+    st.error("Consultant access is disabled: configure PORTAL_PIN_HASH before deployment.")
     st.stop()
+if not DOMAIN_VERIFICATION_SECRET or len(DOMAIN_VERIFICATION_SECRET) < 32:
+    st.warning("Domain ownership verification is disabled until DOMAIN_VERIFICATION_SECRET is configured.")
 
 if st.session_state.get("authenticated"):
     workspace()
