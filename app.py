@@ -14,7 +14,7 @@ from google.adk.models.lite_llm import LiteLlm
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-# Load API keys from Streamlit Secrets (or environment variables)
+# Load API keys securely from Streamlit Secrets (or environment variables)
 NEBIUS_KEY = st.secrets.get("NEBIUS_API_KEY", os.environ.get("NEBIUS_API_KEY", ""))
 TAVILY_KEY = st.secrets.get("TAVILY_API_KEY", os.environ.get("TAVILY_API_KEY", ""))
 
@@ -23,14 +23,14 @@ os.environ["TAVILY_API_KEY"] = TAVILY_KEY
 
 tavily_client = TavilyClient(api_key=TAVILY_KEY)
 
-# Tool 1: SSL & Security Headers
+# Tool 1: SSL Certificate & HTTP Security Headers Check
 def check_ssl_and_headers(domain: str) -> dict:
     """Checks a domain's SSL certificate validity and missing enterprise HTTP security headers."""
     clean_domain = domain.replace("https://", "").replace("http://", "").split("/")[0].strip()
     report = {"domain": clean_domain, "ssl": {}, "missing_security_headers": [], "present_security_headers": []}
     try:
         context = ssl.create_default_context()
-        with socket.create_connection((clean_domain, 443), timeout=5) as sock:
+        with socket.create_connection((clean_domain, 443), timeout=6) as sock:
             with context.wrap_socket(sock, server_hostname=clean_domain) as ssock:
                 cert = ssock.getpeercert()
                 expiry_date = datetime.strptime(cert['notAfter'], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
@@ -47,7 +47,7 @@ def check_ssl_and_headers(domain: str) -> dict:
         "Referrer-Policy"
     ]
     try:
-        resp = requests.get(f"https://{clean_domain}", timeout=6, headers={"User-Agent": "Afriviper-Security-Scanner/1.0"})
+        resp = requests.get(f"https://{clean_domain}", timeout=8, headers={"User-Agent": "Afriviper-Security-Scanner/1.0"})
         for header in required_headers:
             if header in resp.headers:
                 report["present_security_headers"].append(header)
@@ -58,7 +58,7 @@ def check_ssl_and_headers(domain: str) -> dict:
         report["http_error"] = str(e)
     return report
 
-# Tool 2: DNS Email Spoofing Protection
+# Tool 2: DNS Email Spoofing Protection (SPF & DMARC)
 def inspect_dns_security(domain: str) -> dict:
     """Inspects DNS records for SPF and DMARC policies to detect email spoofing vulnerabilities."""
     clean_domain = domain.replace("https://", "").replace("http://", "").split("/")[0].strip()
@@ -83,7 +83,7 @@ def inspect_dns_security(domain: str) -> dict:
         pass
     return dns_report
 
-# Tool 3: Tavily OSINT Recon
+# Tool 3: Tavily OSINT & Digital Footprint Recon
 def osint_web_recon(domain: str) -> str:
     """Uses Tavily to search public web records for exposed subdomains, tech stack, and breach mentions."""
     clean_domain = domain.replace("https://", "").replace("http://", "").split("/")[0].strip()
@@ -119,13 +119,14 @@ def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     pdf.set_xy(12, 18)
     pdf.cell(0, 6, f"External Security Posture Snapshot  |  Target: {clean_domain}  |  Date: {datetime.now().strftime('%Y-%m-%d')}", ln=True)
     
+    # Body Content
     pdf.set_xy(12, 38)
     pdf.set_text_color(30, 30, 30)
     pdf.set_font("Helvetica", "", 10)
     pdf.multi_cell(0, 6, sanitize_for_pdf(report_text))
     return bytes(pdf.output())
 
-# Configure Nebius Agent
+# Configure Nebius Token Factory Agent
 nebius_model = LiteLlm(
     model="openai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
     api_base="https://nebius.com",
@@ -182,9 +183,13 @@ if st.button("Run External Security Audit", type="primary"):
         st.error("API keys are missing. Please configure NEBIUS_API_KEY and TAVILY_API_KEY in Streamlit Secrets.")
     else:
         with st.spinner(f"Scanning {domain_input.strip()} (TLS, Security Headers, SPF/DMARC, OSINT)..."):
-            report_output = asyncio.run(run_audit(domain_input.strip()))
-            st.session_state["last_report"] = report_output
-            st.session_state["last_domain"] = domain_input.strip()
+            try:
+                report_output = asyncio.run(run_audit(domain_input.strip()))
+                st.session_state["last_report"] = report_output
+                st.session_state["last_domain"] = domain_input.strip()
+            except Exception as e:
+                st.error(f"Audit error: {str(e)}")
+                st.info("Tip: Verify that your Nebius Token Factory promo code (tT8YY4Dw2gcg62dj) is redeemed in Billing and your API key is valid.")
 
 if "last_report" in st.session_state and st.session_state["last_report"]:
     st.success(f"Audit complete for **{st.session_state['last_domain']}**")
