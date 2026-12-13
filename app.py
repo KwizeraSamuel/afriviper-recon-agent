@@ -14,12 +14,31 @@ from google.adk.models.lite_llm import LiteLlm
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-# Load API keys securely from Streamlit Secrets (or environment variables)
+# 1. Load Secrets
 NEBIUS_KEY = st.secrets.get("NEBIUS_API_KEY", os.environ.get("NEBIUS_API_KEY", ""))
 TAVILY_KEY = st.secrets.get("TAVILY_API_KEY", os.environ.get("TAVILY_API_KEY", ""))
+PORTAL_PIN = st.secrets.get("PORTAL_PIN", os.environ.get("PORTAL_PIN", "2026"))
 
 os.environ["NEBIUS_API_KEY"] = NEBIUS_KEY
 os.environ["TAVILY_API_KEY"] = TAVILY_KEY
+
+st.set_page_config(page_title="Afriviper Security Recon Portal", page_icon="🛡️", layout="wide")
+
+# 2. Access Control Gate (Protects Your API Credits)
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+
+if not st.session_state["authenticated"]:
+    st.title("🛡️ Afriviper Security & Recon Portal")
+    st.subheader("Authorized Consultant Access Only")
+    pin_attempt = st.text_input("Enter Access PIN", type="password")
+    if st.button("Unlock Portal", type="primary"):
+        if pin_attempt == PORTAL_PIN:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Invalid PIN. Access denied.")
+    st.stop()
 
 tavily_client = TavilyClient(api_key=TAVILY_KEY)
 
@@ -91,7 +110,7 @@ def osint_web_recon(domain: str) -> str:
     results = tavily_client.search(query=query, search_depth="basic", max_results=5)
     return str(results.get("results", []))
 
-# Clean Unicode characters so PDF never prints '?'
+# Clean Unicode characters for crisp PDF typography
 def sanitize_for_pdf(text: str) -> str:
     replacements = {
         "—": "-", "–": "-", "’": "'", "‘": "'",
@@ -102,31 +121,43 @@ def sanitize_for_pdf(text: str) -> str:
     text = text.replace("**", "").replace("### ", "\n").replace("## ", "\n").replace("# ", "\n")
     return text.encode("latin-1", "replace").decode("latin-1")
 
+# Custom Branded PDF Class with Footer
+class AfriviperPDF(FPDF):
+    def __init__(self, target_domain: str):
+        super().__init__()
+        self.target_domain = target_domain
+
+    def header(self):
+        self.set_fill_color(15, 23, 42)
+        self.rect(0, 0, 210, 32, 'F')
+        self.set_text_color(255, 255, 255)
+        self.set_font("Helvetica", "B", 16)
+        self.set_xy(12, 8)
+        self.cell(0, 8, "AFRIVIPER CYBERSECURITY & AI SOLUTIONS", ln=True)
+        self.set_font("Helvetica", "", 9)
+        self.set_xy(12, 18)
+        self.cell(0, 6, f"We Build Intelligent Systems. We Make Them Bulletproof.  |  Target: {self.target_domain}", ln=True)
+        self.set_y(38)
+
+    def footer(self):
+        self.set_y(-18)
+        self.set_draw_color(200, 200, 200)
+        self.line(12, self.get_y(), 198, self.get_y())
+        self.set_font("Helvetica", "I", 8)
+        self.set_text_color(100, 100, 100)
+        self.cell(0, 8, f"Confidential Pre-Audit Snapshot  |  Afriviper (Kampala & Global)  |  Generated {datetime.now().strftime('%Y-%m-%d')}  |  Page {self.page_no()}", align="C")
+
 def build_pdf_bytes(domain: str, report_text: str) -> bytes:
     clean_domain = domain.replace("https://", "").replace("http://", "").split("/")[0].strip()
-    pdf = FPDF()
+    pdf = AfriviperPDF(clean_domain)
     pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    
-    # Branded Header
-    pdf.set_fill_color(15, 23, 42)
-    pdf.rect(0, 0, 210, 32, 'F')
-    pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.set_xy(12, 8)
-    pdf.cell(0, 8, "AFRIVIPER CYBERSECURITY & AI SOLUTIONS", ln=True)
-    pdf.set_font("Helvetica", "", 10)
-    pdf.set_xy(12, 18)
-    pdf.cell(0, 6, f"External Security Posture Snapshot  |  Target: {clean_domain}  |  Date: {datetime.now().strftime('%Y-%m-%d')}", ln=True)
-    
-    # Body Content
-    pdf.set_xy(12, 38)
+    pdf.set_auto_page_break(auto=True, margin=22)
     pdf.set_text_color(30, 30, 30)
     pdf.set_font("Helvetica", "", 10)
     pdf.multi_cell(0, 6, sanitize_for_pdf(report_text))
     return bytes(pdf.output())
 
-# Configure Nebius Token Factory Agent (Split URL prevents link-shortening)
+# Configure Nebius Token Factory Agent
 NEBIUS_ENDPOINT = "".join(["https://", "api.", "tokenfactory.", "us-north1.", "nebius.", "com/v1"])
 
 nebius_model = LiteLlm(
@@ -170,37 +201,22 @@ async def run_audit(target_domain: str) -> str:
             final_report = full_text[full_text.index(marker):].strip() if marker in full_text else full_text
     return final_report
 
-# Streamlit Web Interface
-st.set_page_config(page_title="Afriviper Security Recon Agent", page_icon="🛡️", layout="wide")
-st.title("🛡️ Afriviper Autonomous Security & Recon Portal")
-st.markdown("Passive External Attack Surface, DNS/Email Spoofing & OSINT Intelligence Engine")
+# Main Portal UI
+col1, col2 = st.columns([5, 1])
+with col1:
+    st.title("🛡️ Afriviper Autonomous Security & Recon Portal")
+    st.markdown("Passive External Attack Surface, DNS/Email Spoofing & OSINT Intelligence Engine")
+with col2:
+    if st.button("Lock Portal"):
+        st.session_state["authenticated"] = False
+        st.rerun()
 
-domain_input = st.text_input("Enter Target Company Domain (e.g., example.com)", placeholder="company.com")
+tab_single, tab_batch = st.tabs(["Single Domain Audit", "Batch Prospect Scanner"])
 
-if st.button("Run External Security Audit", type="primary"):
-    if not domain_input.strip():
-        st.warning("Please enter a valid domain name.")
-    elif not NEBIUS_KEY or not TAVILY_KEY:
-        st.error("API keys are missing. Please configure NEBIUS_API_KEY and TAVILY_API_KEY in Streamlit Secrets.")
-    else:
-        with st.spinner(f"Scanning {domain_input.strip()} (TLS, Security Headers, SPF/DMARC, OSINT)..."):
-            try:
-                report_output = asyncio.run(run_audit(domain_input.strip()))
-                st.session_state["last_report"] = report_output
-                st.session_state["last_domain"] = domain_input.strip()
-            except Exception as e:
-                st.error(f"Audit error: {str(e)}")
-
-if "last_report" in st.session_state and st.session_state["last_report"]:
-    st.success(f"Audit complete for **{st.session_state['last_domain']}**")
-    pdf_bytes = build_pdf_bytes(st.session_state["last_domain"], st.session_state["last_report"])
-    clean_name = st.session_state["last_domain"].replace("https://", "").replace("http://", "").split("/")[0].replace(".", "_")
-    
-    st.download_button(
-        label="📄 Download Branded Executive PDF Report",
-        data=pdf_bytes,
-        file_name=f"Afriviper_Security_Snapshot_{clean_name}.pdf",
-        mime="application/pdf"
-    )
-    st.divider()
-    st.text(st.session_state["last_report"])
+with tab_single:
+    domain_input = st.text_input("Enter Target Company Domain (e.g., example.com)", placeholder="company.com")
+    if st.button("Run External Security Audit", type="primary"):
+        if not domain_input.strip():
+            st.warning("Please enter a valid domain name.")
+        else:
+            with st.spinner(f"Scanning {domain_input.strip()} (TLS, Security Headers, SPF/DMARC, OSINT)..."):
