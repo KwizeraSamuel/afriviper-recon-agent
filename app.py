@@ -6,7 +6,10 @@ so it cannot add, drop or re-grade a finding.
 """
 
 import asyncio
+import csv
+import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
@@ -49,6 +52,7 @@ NEBIUS_BASE = get_secret("NEBIUS_API_BASE", "https://api.tokenfactory.us-north1.
 NEBIUS_MODEL = get_secret("NEBIUS_MODEL", "zai-org/GLM-5.4")
 EMAIL = get_secret("CONTACT_EMAIL", "kwizersamuel1999ganza@gmail.com")
 PHONE = get_secret("CONTACT_PHONE", "+256 700 492 998")
+LEAD_WEBHOOK_URL = get_secret("LEAD_WEBHOOK_URL")  # Slack, Discord, Zapier or Make
 LINKEDIN = "https://www.linkedin.com/in/kwizera-samuel-08421438a"
 CONTACT = f"{EMAIL}  |  {PHONE}"
 
@@ -364,7 +368,7 @@ def control_table(findings: list, passed: list, unknown: list) -> list:
     return rows
 
 
-def run_checks(domain: str) -> dict:
+def run_checks(domain: str, search_mentions: bool = True) -> dict:
     host = normalize_domain(domain)
     findings, passed, unknown = [], [], []
     try:
@@ -400,7 +404,7 @@ def run_checks(domain: str) -> dict:
     return {
         "domain": host, "date": datetime.now(timezone.utc).strftime("%d %B %Y"),
         "score": score, "grade": grade, "rating": rating, "rows": rows, "findings": findings, "passed": passed,
-        "unknown": unknown, "subdomains": subdomains, "mentions": public_mentions(host),
+        "unknown": unknown, "subdomains": subdomains, "mentions": public_mentions(host) if search_mentions else [],
     }
 
 
@@ -614,6 +618,165 @@ def build_pdf(report: dict) -> bytes:
     return bytes(pdf.output())
 
 
+# ------------------------------------------------------------ public visitors
+EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[a-zA-Z]{2,}$")
+LEAD_FIELDS = ["time", "name", "email", "phone", "domain", "score", "risk", "ownership"]
+
+
+@st.cache_resource
+def lead_store() -> list:
+    """Held in memory only: it empties when the app restarts or sleeps."""
+    return []
+
+
+@st.cache_resource
+def public_scan_times() -> list:
+    """Shared by all visitors, so reloading the page does not reset the limit."""
+    return []
+
+
+def allow_public_scan() -> bool:
+    now = time.time()
+    shared = public_scan_times()
+    shared[:] = [t for t in shared if now - t < 3600]
+    mine = [t for t in st.session_state.get("my_scans", []) if now - t < 3600]
+    if len(mine) >= 5 or len(shared) >= 60:
+        return False
+    shared.append(now)
+    st.session_state["my_scans"] = mine + [now]
+    return True
+
+
+def ownership_code(domain: str, email: str) -> str:
+    """The same visitor and domain always get the same code, and it cannot be guessed."""
+    digest = hmac.new(NEBIUS_KEY.encode(), f"{domain}|{email.lower()}".encode(), hashlib.sha256)
+    return "afriviper-verify=" + digest.hexdigest()[:24]
+
+
+def owns_domain(domain: str, email: str) -> bool:
+    try:
+        return ownership_code(domain, email) in txt_records(f"_afriviper.{domain.removeprefix('www.')}")
+    except Exception:
+        return False
+
+
+def save_lead(lead: dict):
+    if lead not in lead_store():
+        lead_store().append(lead)
+    if not LEAD_WEBHOOK_URL:
+        return
+    text = (f"New Afriviper lead: {lead['name']} ({lead['email']}, {lead['phone']}) checked "
+            f"{lead['domain']}: {lead['score']}, {lead['risk']}. Ownership: {lead['ownership']}")
+    text = text.replace("&", "and").replace("<", "(").replace(">", ")")
+    try:
+        # "text" is read by Slack, "content" by Discord.
+        requests.post(LEAD_WEBHOOK_URL, timeout=5,
+                      json={"text": text, "content": text, "allowed_mentions": {"parse": []}})
+    except requests.RequestException:
+        logging.warning("Lead webhook failed for %s", lead["domain"])
+
+
+def leads_csv(leads: list) -> str:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=LEAD_FIELDS)
+    writer.writeheader()
+    for lead in leads:
+        # Stop spreadsheet programs from running visitor input as a formula.
+        writer.writerow({k: f"'{v}" if str(v).startswith(("=", "+", "-", "@")) else v for k, v in lead.items()})
+    return buffer.getvalue()
+
+
+def free_check():
+    st.subheader("⚡ Free External Security Score")
+    st.caption("A passive check of your organisation's public domain. It takes under a minute.")
+    with st.form("public_check"):
+        domain = st.text_input("Your organisation's domain", placeholder="yourcompany.co.ug")
+        go = st.form_submit_button("Check my security score", type="primary")
+    if go:
+        st.session_state.pop("public_report", None)
+        st.session_state.pop("lead", None)
+        if not domain.strip():
+            st.warning("Enter a domain.")
+        elif not allow_public_scan():
+            st.warning("The free check limit has been reached. Try again in an hour, or contact us.")
+        else:
+            with st.spinner("Checking..."):
+                try:
+                    report = run_checks(domain, search_mentions=False)
+                    report["summary"], report["note"] = template_summary(report), None
+                    st.session_state["public_report"] = report
+                except (ValueError, OSError) as e:
+                    st.error(str(e))
+
+    report = st.session_state.get("public_report")
+    if not report:
+        return
+    a, b, c = st.columns(3)
+    a.metric("Score", f"{report['score']}/100")
+    b.metric("Grade", report["grade"])
+    c.metric("Risk", report["rating"].title())
+    icons = {"PASS": "✅", "WARNING": "⚠️", "HIGH": "🚨", "CRITICAL": "🚨", "NOT CHECKED": "❔"}
+    st.text("\n".join(f"{icons[status]} {name}: {status}" for name, status, _, _ in report["rows"]))
+
+    if "lead" not in st.session_state:
+        st.info("Want the full report with the fixes for each issue?")
+        with st.form("lead_form"):
+            name = st.text_input("Full name", max_chars=80)
+            email = st.text_input("Work email", max_chars=120)
+            phone = st.text_input("Phone or WhatsApp (optional)", max_chars=30)
+            consent = st.checkbox("Afriviper may store these details and contact me about this report.")
+            send = st.form_submit_button("Request my report", type="primary")
+        if send:
+            email = email.strip().lower()
+            if not name.strip() or not EMAIL_RE.match(email):
+                st.error("Enter your name and a valid email address.")
+            elif not consent:
+                st.error("Tick the box so that we may contact you.")
+            else:
+                lead = {
+                    "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    "name": " ".join(name.split()), "email": email, "phone": phone.strip() or "-",
+                    "domain": report["domain"], "score": f"{report['score']}/100 (grade {report['grade']})",
+                    "risk": report["rating"], "ownership": "not verified",
+                }
+                save_lead(lead)
+                st.session_state["lead"] = lead
+                st.rerun()
+        return
+
+    lead = st.session_state["lead"]
+    if lead["ownership"] == "verified":
+        st.success("Ownership confirmed. Your full report is ready.")
+        st.download_button("Download PDF report", build_pdf(report),
+                           file_name=f"Afriviper_{report['domain'].replace('.', '_')}.pdf",
+                           mime="application/pdf", type="primary")
+        return
+    st.success("Request received. We will confirm you represent this organisation, then send your report.")
+    with st.expander("Get it now by proving you control the domain"):
+        st.write("Ask whoever manages your domain to add this DNS TXT record, then press Verify.")
+        st.code(f"Name:  _afriviper.{report['domain'].removeprefix('www.')}\n"
+                f"Value: {ownership_code(report['domain'], lead['email'])}", language=None)
+        if st.button("Verify"):
+            if owns_domain(report["domain"], lead["email"]):
+                lead["ownership"] = "verified"
+                save_lead(lead)
+                st.rerun()
+            else:
+                st.warning("Record not found yet. DNS changes can take a while to appear.")
+
+
+def leads_tab():
+    leads = lead_store()
+    if not LEAD_WEBHOOK_URL:
+        st.warning("Leads here are lost when the app restarts. Add LEAD_WEBHOOK_URL in Secrets to keep a copy.")
+    if not leads:
+        st.info("No requests yet.")
+        return
+    st.dataframe(leads, hide_index=True, width="stretch")
+    st.download_button("Export leads to CSV", leads_csv(leads), mime="text/csv",
+                       file_name=f"Afriviper_leads_{datetime.now(timezone.utc):%Y%m%d}.csv")
+
+
 # ------------------------------------------------------------------- interface
 st.markdown(
     """
@@ -654,29 +817,9 @@ def failed_pin_times() -> list:
 
 
 def sign_in_page():
-    st.subheader("What We Assess")
-    for column, (title, text) in zip(st.columns(4), PILLARS):
-        column.markdown(f'<div class="pillar-card"><h4>{title}</h4><p>{text}</p></div>', unsafe_allow_html=True)
-    st.divider()
-    about, login = st.columns([3, 2], gap="large")
-    with about:
-        st.subheader("Engagement & Governance Standards")
-        st.markdown(
-            "- **Passive and non-intrusive:** public DNS records, a TLS handshake, ordinary web requests and "
-            "public sources. No logins, exploitation or port scanning.\n"
-            "- **Clear scoring:** a 0-100 score and grade, with every deduction explained.\n"
-            "- **Boardroom-ready PDF:** P1 (0-7 days), P2 (1-4 weeks) and P3 (1-3 months) actions.\n"
-            "- **Based in Kampala, Uganda:** for banks, fintechs, SACCOs, healthcare providers and remote teams."
-        )
-        st.subheader("Lead Principal Consultant & Direct Contact")
-        st.markdown(
-            "- **Kwizera Samuel**, Principal Security & AI Consultant (BSc Computer Science, Makerere University)\n"
-            "- **Credentials:** IBM Certified in Cybersecurity, Cloud Security, GRC & Data Privacy, Incident "
-            "Response & Forensics; OPSWAT Critical Infrastructure Protection (ICIP)\n"
-            f"- **Email:** [{EMAIL}](mailto:{EMAIL})\n"
-            f"- **Phone & WhatsApp:** {PHONE}\n"
-            f"- **LinkedIn:** [Kwizera Samuel]({LINKEDIN})"
-        )
+    check, login = st.columns([3, 2], gap="large")
+    with check:
+        free_check()
     with login:
         with st.form("sign_in"):
             st.subheader("🔐 Consultant Sign-In")
@@ -694,6 +837,29 @@ def sign_in_page():
             else:
                 failures.append(time.time())
                 st.error("Invalid PIN. Access denied.")
+    st.divider()
+    st.subheader("What We Assess")
+    for column, (title, text) in zip(st.columns(4), PILLARS):
+        column.markdown(f'<div class="pillar-card"><h4>{title}</h4><p>{text}</p></div>', unsafe_allow_html=True)
+    st.divider()
+    with st.container():
+        st.subheader("Engagement & Governance Standards")
+        st.markdown(
+            "- **Passive and non-intrusive:** public DNS records, a TLS handshake, ordinary web requests and "
+            "public sources. No logins, exploitation or port scanning.\n"
+            "- **Clear scoring:** a 0-100 score and grade, with every deduction explained.\n"
+            "- **Boardroom-ready PDF:** P1 (0-7 days), P2 (1-4 weeks) and P3 (1-3 months) actions.\n"
+            "- **Based in Kampala, Uganda:** for banks, fintechs, SACCOs, healthcare providers and remote teams."
+        )
+        st.subheader("Lead Principal Consultant & Direct Contact")
+        st.markdown(
+            "- **Kwizera Samuel**, Principal Security & AI Consultant (BSc Computer Science, Makerere University)\n"
+            "- **Credentials:** IBM Certified in Cybersecurity, Cloud Security, GRC & Data Privacy, Incident "
+            "Response & Forensics; OPSWAT Critical Infrastructure Protection (ICIP)\n"
+            f"- **Email:** [{EMAIL}](mailto:{EMAIL})\n"
+            f"- **Phone & WhatsApp:** {PHONE}\n"
+            f"- **LinkedIn:** [Kwizera Samuel]({LINKEDIN})"
+        )
 
 
 def show_report(report: dict, key: str):
@@ -730,7 +896,14 @@ def workspace():
         st.session_state.clear()
         st.rerun()
     st.session_state.setdefault("reports", {})
+    review, inbound = st.tabs(["Security review", f"Leads ({len(lead_store())})"])
+    with inbound:
+        leads_tab()
+    with review:
+        review_tab()
 
+
+def review_tab():
     with st.form("scan"):
         raw = st.text_area("Domains to review, one per line (up to 10)", placeholder="company.co.ug")
         allowed = st.checkbox("I have permission to review these domains.")
