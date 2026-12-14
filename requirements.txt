@@ -1,8 +1,10 @@
-streamlit>=1.40,<2
-requests>=2.32,<3
-dnspython>=2.6,<3
-fpdf2>=2.8,<3
+streamlit==1.68.0
+fpdf2==2.8.7
+google-adk==2.16.1
+litellm==1.113.4
 tavily-python>=0.5,<1
-pytest>=8,<9
-google-adk>=1,<2
-litellm>=1.60,<2
+dnspython>=2.6,<3
+requests>=2.32,<3
+urllib3>=2,<3
+certifi
+psycopg[binary]>=3.2,<4

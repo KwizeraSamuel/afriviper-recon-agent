@@ -7,20 +7,16 @@ so it cannot add, drop or re-grade a finding.
 
 import asyncio
 import csv
-import hashlib
-import hmac
 import io
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
-from security_hardening import (normalize_domain, assert_public_host, safe_get, make_password_hash, verify_password, ownership_code as secure_ownership_code)
+import secrets
 import ssl
 import time
+import uuid
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
 
 import dns.resolver
 import requests
@@ -28,6 +24,11 @@ import streamlit as st
 from fpdf import FPDF
 from fpdf.fonts import FontFace
 from tavily import TavilyClient
+
+from security_hardening import (NoAddress, ai_text_problem, assert_public_host, authenticate, connect_public,
+                                make_password_hash, normalize_domain, ownership_code as secure_ownership_code,
+                                safe_get, session_expired, webhook_allowed)
+from storage import LEAD_FIELDS, STATUSES, Store
 
 st.set_page_config(
     page_title="Afriviper Cybersecurity & AI Solutions | Recon Portal",
@@ -50,6 +51,7 @@ NEBIUS_KEY = get_secret("NEBIUS_API_KEY")
 TAVILY_KEY = get_secret("TAVILY_API_KEY")
 PORTAL_PIN_HASH = get_secret("PORTAL_PIN_HASH")
 PORTAL_PIN_LEGACY = get_secret("PORTAL_PIN")
+DATABASE_URL = get_secret("DATABASE_URL")
 DOMAIN_VERIFICATION_SECRET = get_secret("DOMAIN_VERIFICATION_SECRET")
 NEBIUS_BASE = get_secret("NEBIUS_API_BASE", "https://api.tokenfactory.us-north1.nebius.com/v1")
 NEBIUS_MODEL = get_secret("NEBIUS_MODEL", "zai-org/GLM-5.4")
@@ -89,7 +91,7 @@ def check_certificate(host: str):
     findings, passed, unknown = [], [], []
     try:
         context = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=8) as sock:
+        with connect_public(host, 443) as sock:
             with context.wrap_socket(sock, server_hostname=host) as tls:
                 cert = tls.getpeercert()
                 version = tls.version()
@@ -110,7 +112,7 @@ def check_certificate(host: str):
             "Browsers warn visitors, and connections can be impersonated.",
             "Install a valid certificate with the full chain for this hostname.", "ISO 27001 A.8.24",
         ))
-    except OSError as e:
+    except (OSError, ValueError) as e:
         unknown.append(f"TLS certificate: {e}")
     return findings, passed, unknown
 
@@ -140,7 +142,7 @@ def check_web(host: str):
     try:
         resp = safe_get(f"https://{host}")
         response_status, response_url = resp.status_code, resp.url
-        headers = dict(resp.headers)
+        headers = resp.headers  # case-insensitive: many servers send lowercase names
         resp.close()
         if response_status >= 400:
             unknown.append(f"Security headers: server answered {response_status}, possibly blocking automated checks")
@@ -306,7 +308,7 @@ def public_mentions(host: str) -> list:
     except Exception:
         return []
     return [
-        {"title": r.get("title", "")[:120], "url": r.get("url", "")}
+        {"title": r.get("title", "")[:120], "url": r.get("url", ""), "snippet": r.get("content", "")[:300]}
         for r in result.get("results", [])
         if root in f"{r.get('title', '')} {r.get('content', '')} {r.get('url', '')}".lower()
     ]
@@ -401,7 +403,7 @@ def run_checks(domain: str, search_mentions: bool = True, country: str = "") -> 
     try:
         assert_public_host(host)
         web_checks = [check_certificate, check_web]
-    except socket.gaierror:
+    except NoAddress:
         web_checks = []
         unknown.append("Website checks: the name has no web address")
     for check in web_checks + [check_email]:
@@ -483,9 +485,10 @@ def write_summary(report: dict):
     try:
         text = asyncio.run(ask_agent(json.dumps(facts), SUMMARY_RULES, "afriviper_report_writer"))
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).replace("**", "").strip()
-        if text:
+        problem = ai_text_problem(text, report["score"], (report["domain"],), 1500)
+        if not problem:
             return text, None
-        return template_summary(report), "The model returned no text, so a standard summary was used."
+        return template_summary(report), f"The AI summary was rejected ({problem}), so a standard summary was used."
     except Exception as e:
         return template_summary(report), f"AI summary unavailable ({type(e).__name__}), standard summary used."
 
@@ -525,12 +528,17 @@ def draft_outreach(report: dict) -> str:
     facts = {
         "domain": report["domain"], "passed": report["passed"], "not_checked": report["unknown"],
         "findings": [{k: f[k] for k in ("severity", "title", "impact")} for f in report["findings"]],
+        "score": report["score"],
         "contact": CONTACT, "website": WEBSITE_URL,
     }
     try:
         text = asyncio.run(ask_agent(json.dumps(facts), OUTREACH_RULES, "afriviper_outreach_writer"))
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).replace("**", "").strip()
-        return text or template_outreach(report)
+        problem = ai_text_problem(text, report["score"], (report["domain"], EMAIL, WEBSITE_URL, LINKEDIN), 2500)
+        if problem:
+            logging.warning("Outreach draft rejected: %s", problem)
+            return template_outreach(report)
+        return text
     except Exception as e:
         logging.warning("Outreach draft failed: %s", type(e).__name__)
         return template_outreach(report)
@@ -606,7 +614,8 @@ class Report(FPDF):
         self.ln(1)
 
 
-def build_pdf(report: dict) -> bytes:
+def build_pdf(report: dict, preliminary: bool = False) -> bytes:
+    """The preliminary version gives score and control status only, never evidence or fixes."""
     pdf = Report(report["domain"])
     pdf.add_page()
     top = pdf.get_y()
@@ -642,10 +651,19 @@ def build_pdf(report: dict) -> bytes:
         pdf.cell(28, 6.5, status, border=1, align="C", fill=True)
         pdf.set_font("Helvetica", "", 8)
         pdf.set_text_color(*INK)
-        pdf.cell(86, 6.5, latin(note)[:58], border=1)
+        pdf.cell(86, 6.5, "Details in the full report" if preliminary and status not in ("PASS", "NOT CHECKED")
+                 else latin(note)[:58], border=1)
         pdf.cell(16, 6.5, impact, border=1, align="C")
         pdf.ln()
     pdf.ln(2)
+    if preliminary:
+        pdf.heading("Preliminary report")
+        pdf.para("This shows which protections passed or need attention. Evidence and fixes are released "
+                 "once we confirm that you control or represent this domain.", 9)
+        pdf.heading("Scope and limits")
+        pdf.para("Point-in-time, passive checks of public information. No exploitation, login attempts or "
+                 "port scanning. The score is an Afriviper weighting, not an industry certification.", 9)
+        return bytes(pdf.output())
     pdf.heading("Management summary")
     pdf.para(report["summary"])
 
@@ -697,31 +715,35 @@ def build_pdf(report: dict) -> bytes:
 
 # ------------------------------------------------------------ public visitors
 EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[a-zA-Z]{2,}$")
-LEAD_FIELDS = ["time", "name", "email", "phone", "domain", "score", "risk", "ownership"]
+VERIFICATION_ON = len(DOMAIN_VERIFICATION_SECRET) >= 32
+SERVICES = (
+    "Authorised external penetration test",
+    "AI agent security and guardrail audit",
+    "Data protection (Uganda DPPA) and ISO 27001 readiness",
+    "P1 security hardening sprint",
+    "Continuous attack-surface monitoring",
+    "Security architecture or infrastructure review",
+    "Cloud security and configuration review",
+    "Cybersecurity consultation",
+)
 
 
 @st.cache_resource
-def lead_store() -> list:
-    """Held in memory only: it empties when the app restarts or sleeps."""
-    return []
+def get_store(url: str) -> Store:
+    return Store(url)
 
 
-@st.cache_resource
-def public_scan_times() -> list:
-    """Shared by all visitors, so reloading the page does not reset the limit."""
-    return []
+def store() -> Store:
+    return get_store(DATABASE_URL)
+
+
+def visitor_id() -> str:
+    """Per browser session. The shared limits still apply if a visitor reloads."""
+    return st.session_state.setdefault("visitor_id", uuid.uuid4().hex)
 
 
 def allow_public_scan() -> bool:
-    now = time.time()
-    shared = public_scan_times()
-    shared[:] = [t for t in shared if now - t < 3600]
-    mine = [t for t in st.session_state.get("my_scans", []) if now - t < 3600]
-    if len(mine) >= 5 or len(shared) >= 60:
-        return False
-    shared.append(now)
-    st.session_state["my_scans"] = mine + [now]
-    return True
+    return store().take("scan", visitor_id(), 3600, per_subject=5, overall=60)
 
 
 def ownership_code(domain: str, email: str) -> str:
@@ -736,30 +758,32 @@ def owns_domain(domain: str, email: str) -> bool:
         return False
 
 
-def save_lead(lead: dict):
-    if lead not in lead_store():
-        lead_store().append(lead)
+def notify(text: str):
+    """Send a short alert to Slack, Discord, Zapier or Make."""
     if not LEAD_WEBHOOK_URL:
         return
-    text = (f"New Afriviper lead: {lead['name']} ({lead['email']}, {lead['phone']}) checked "
-            f"{lead['domain']}: {lead['score']}, {lead['risk']}. Ownership: {lead['ownership']}")
+    if not webhook_allowed(LEAD_WEBHOOK_URL):
+        logging.warning("Webhook not sent: LEAD_WEBHOOK_URL must be HTTPS to a public host")
+        return
     text = text.replace("&", "and").replace("<", "(").replace(">", ")")
     try:
         # "text" is read by Slack, "content" by Discord.
-        requests.post(LEAD_WEBHOOK_URL, timeout=5,
+        requests.post(LEAD_WEBHOOK_URL, timeout=5, allow_redirects=False,
                       json={"text": text, "content": text, "allowed_mentions": {"parse": []}})
     except requests.RequestException:
-        logging.warning("Lead webhook failed for %s", lead["domain"])
+        logging.warning("Webhook delivery failed")
 
 
-def leads_csv(leads: list) -> str:
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=LEAD_FIELDS)
-    writer.writeheader()
-    for lead in leads:
-        # Stop spreadsheet programs from running visitor input as a formula.
-        writer.writerow({k: f"'{v}" if str(v).startswith(("=", "+", "-", "@")) else v for k, v in lead.items()})
-    return buffer.getvalue()
+def save_lead(lead: dict) -> bool:
+    saved = True
+    try:
+        store().save_lead(lead)
+    except Exception:
+        logging.exception("Could not store a lead")
+        saved = False
+    notify(f"Afriviper lead: {lead['name']} ({lead['email']}, {lead['phone']}) checked {lead['domain']}: "
+           f"{lead['score']}, {lead['risk']}. Ownership: {lead['ownership']}")
+    return saved or bool(LEAD_WEBHOOK_URL)
 
 
 def free_check():
@@ -815,9 +839,13 @@ def free_check():
                     "domain": report["domain"], "score": f"{report['score']}/100 (grade {report['grade']})",
                     "risk": report["rating"], "ownership": "not verified",
                 }
-                save_lead(lead)
-                st.session_state["lead"] = lead
-                st.rerun()
+                if not store().take("lead", email, 86400, per_subject=5, overall=200):
+                    st.error("Too many requests today. Please contact us directly.")
+                elif save_lead(lead):
+                    st.session_state["lead"] = lead
+                    st.rerun()
+                else:
+                    st.error(f"We could not save your request. Please email {EMAIL}.")
         return
 
     lead = st.session_state["lead"]
@@ -828,6 +856,11 @@ def free_check():
                            mime="application/pdf", type="primary")
         return
     st.success("Request received. We will confirm you represent this organisation, then send your report.")
+    st.download_button("Download preliminary report", build_pdf(report, preliminary=True),
+                       file_name=f"Afriviper_preliminary_{report['domain'].replace('.', '_')}.pdf",
+                       mime="application/pdf")
+    if not VERIFICATION_ON:
+        return
     with st.expander("Get it now by proving you control the domain"):
         st.write("Ask whoever manages your domain to add this DNS TXT record, then press Verify.")
         st.code(f"Name:  _afriviper.{report['domain'].removeprefix('www.')}\n"
@@ -841,16 +874,152 @@ def free_check():
                 st.warning("Record not found yet. DNS changes can take a while to appear.")
 
 
-def leads_tab():
-    leads = lead_store()
-    if not LEAD_WEBHOOK_URL:
-        st.warning("Leads here are lost when the app restarts. Add LEAD_WEBHOOK_URL in Secrets to keep a copy.")
+def service_request_form():
+    st.caption("Tell us what you need. Sending this does not start any scan or test: we first agree the "
+               "scope with you and receive written authorisation.")
+    with st.form("service_request", clear_on_submit=False):
+        service = st.selectbox("Service", SERVICES)
+        name = st.text_input("Your name", max_chars=80, key="sr_name")
+        organisation = st.text_input("Organisation", max_chars=120, key="sr_org")
+        email = st.text_input("Work email address", max_chars=120, key="sr_email")
+        phone = st.text_input("Phone or WhatsApp number (optional)", max_chars=30, key="sr_phone")
+        domain = st.text_input("Domain concerned (optional)", max_chars=253, key="sr_domain")
+        description = st.text_area("What do you need?", max_chars=2000, key="sr_text")
+        authorised = st.checkbox("I am authorised to make this request for the organisation.", key="sr_auth")
+        consent = st.checkbox("Afriviper may store these details and contact me.", key="sr_consent")
+        submitted = st.form_submit_button("Send request", type="primary")
+    if not submitted:
+        return
+    email = email.strip().lower()
+    if not name.strip() or not organisation.strip():
+        st.error("Enter your name and organisation.")
+        return
+    if not EMAIL_RE.match(email):
+        st.error("Enter a valid email address.")
+        return
+    if not description.strip():
+        st.error("Describe what you need.")
+        return
+    if not (authorised and consent):
+        st.error("Tick both boxes to continue.")
+        return
+    if domain.strip():
+        try:
+            domain = normalize_domain(domain)
+        except ValueError as e:
+            st.error(str(e))
+            return
+    try:
+        if not store().take("service", email, 86400, per_subject=3, overall=50):
+            st.error(f"Too many requests today. Please email {EMAIL}.")
+            return
+        reference = store().add_request(
+            name=" ".join(name.split()), organisation=" ".join(organisation.split()), email=email,
+            phone=phone.strip(), service=service, domain=domain.strip(), description=description.strip())
+    except Exception:
+        logging.exception("Could not store a service request")
+        st.error(f"We could not save your request. Please email {EMAIL} or call {PHONE}.")
+        return
+    notify(f"Afriviper service request {reference}: {organisation.strip()} asks for {service}. "
+           f"Contact {name.strip()} ({email}).")
+    st.success(f"Request received. Your reference is {reference}. We will review it and contact you.")
+
+
+def md_safe(text: str) -> str:
+    """Stop visitor text being read as Markdown (links or remote images) in labels."""
+    return re.sub(r"([\\`*_{}\[\]()<>#+!|~:$-])", r"\\\1", text)
+
+
+def table_csv(rows: list, fields: list) -> str:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fields)
+    writer.writeheader()
+    for row in rows:
+        # Stop spreadsheet programs from running visitor input as a formula.
+        writer.writerow({k: f"'{row[k]}" if str(row[k]).startswith(("=", "+", "-", "@", "\t", "\r")) else row[k]
+                         for k in fields})
+    return buffer.getvalue()
+
+
+def leads_csv(leads: list) -> str:
+    return table_csv(leads, LEAD_FIELDS)
+
+
+def requests_tab(user: str, role: str):
+    records = store().requests()
+    if not records:
+        st.info("No service requests yet.")
+        return
+    a, b = st.columns(2)
+    status_filter = a.multiselect("Status", STATUSES, placeholder="All statuses")
+    service_filter = b.multiselect("Service", SERVICES, placeholder="All services")
+    shown = [r for r in records if (not status_filter or r["status"] in status_filter)
+             and (not service_filter or r["service"] in service_filter)]
+    st.caption(f"{len(shown)} of {len(records)} request(s)")
+    if role == "owner" and shown:
+        st.download_button("Export requests to CSV", table_csv(shown, list(shown[0])), mime="text/csv",
+                           file_name=f"Afriviper_requests_{datetime.now(timezone.utc):%Y%m%d}.csv")
+    for r in shown:
+        rid = r["id"]
+        with st.expander(f"{md_safe(r['organisation'])} | {r['service']} | {r['status']}"):
+            st.text(f"Reference: {rid}\nReceived: {r['created_at']}\nContact: {r['name']}\n"
+                    f"Email: {r['email']}\nPhone: {r['phone'] or '-'}\nDomain: {r['domain'] or '-'}\n\n"
+                    f"{r['description']}")
+            if r["reviewed_by"]:
+                st.caption(f"Last reviewed by {r['reviewed_by']} on {r['reviewed_at']}")
+            with st.form(f"review_{rid}"):
+                status = st.selectbox("Set status", STATUSES, index=STATUSES.index(r["status"]), key=f"st_{rid}")
+                notes = st.text_area("Internal notes", r["admin_notes"], max_chars=4000, key=f"no_{rid}")
+                if st.form_submit_button("Save"):
+                    store().update_request(rid, status, notes, user)
+                    store().log(user, "request updated", f"{rid} -> {status}")
+                    st.rerun()
+            if role == "owner" and st.checkbox("I want to delete this request", key=f"del_{rid}"):
+                if st.button("Delete permanently", key=f"delb_{rid}"):
+                    store().delete_request(rid)
+                    store().log(user, "request deleted", rid)
+                    st.rerun()
+
+
+def leads_tab(role: str):
+    leads = store().leads()
     if not leads:
-        st.info("No requests yet.")
+        st.info("No leads yet.")
         return
     st.dataframe(leads, hide_index=True, width="stretch")
-    st.download_button("Export leads to CSV", leads_csv(leads), mime="text/csv",
-                       file_name=f"Afriviper_leads_{datetime.now(timezone.utc):%Y%m%d}.csv")
+    if role == "owner":
+        st.download_button("Export leads to CSV", leads_csv(leads), mime="text/csv",
+                           file_name=f"Afriviper_leads_{datetime.now(timezone.utc):%Y%m%d}.csv")
+
+
+def team_tab():
+    st.subheader("Add or change an account")
+    st.caption("Creates the lines to paste into Streamlit Secrets. Nothing is saved here.")
+    with st.form("new_account", clear_on_submit=True):
+        username = st.text_input("Username", max_chars=30)
+        password = st.text_input("Passphrase (at least 12 characters)", type="password", max_chars=200)
+        role = st.selectbox("Role", ("analyst", "owner"))
+        make = st.form_submit_button("Create secrets lines")
+    if make:
+        name = username.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_-]{2,30}", name):
+            st.error("Use 2-30 letters, numbers, - or _ for the username.")
+        else:
+            try:
+                st.code(f'[admins.{name}]\npassword_hash = "{make_password_hash(password)}"\nrole = "{role}"',
+                        language="toml")
+            except ValueError as e:
+                st.error(str(e))
+    if not VERIFICATION_ON:
+        st.subheader("Domain verification secret")
+        st.caption("Not configured yet. Paste this line into Secrets, above any [admins] section.")
+        st.code(f'DOMAIN_VERIFICATION_SECRET = "{secrets.token_urlsafe(48)}"', language="toml")
+    st.subheader("Recent activity")
+    activity = store().activity()
+    if activity:
+        st.dataframe(activity, hide_index=True, width="stretch")
+    else:
+        st.info("Nothing yet.")
 
 
 # ------------------------------------------------------------------- interface
@@ -886,10 +1055,74 @@ PILLARS = (
 )
 
 
-@st.cache_resource
-def failed_pin_times() -> list:
-    """Shared across sessions, so reloading the page does not reset the counter."""
-    return []
+def load_accounts() -> dict:
+    """[admins.<name>] sections in Secrets."""
+    try:
+        return {str(name).lower(): {"password_hash": str(a["password_hash"]), "role": str(a.get("role", "analyst"))}
+                for name, a in st.secrets.get("admins", {}).items()}
+    except Exception:
+        return {}
+
+
+def check_login(username: str, password: str):
+    """Returns (username, role) or None. A single shared PIN applies only until accounts exist."""
+    accounts = load_accounts()
+    if accounts:
+        role = authenticate(username, password, accounts)
+        return (username.strip().lower(), role) if role else None
+    if PORTAL_PIN_HASH:
+        legacy = {"owner": {"password_hash": PORTAL_PIN_HASH, "role": "owner"}}
+        return ("owner", "owner") if authenticate("owner", password, legacy) else None
+    if PORTAL_PIN_LEGACY and secrets.compare_digest(password.encode(), PORTAL_PIN_LEGACY.encode()):
+        return ("owner", "owner")
+    return None
+
+
+def sign_in_form():
+    named = bool(load_accounts())
+    if not (named or PORTAL_PIN_HASH or PORTAL_PIN_LEGACY):
+        st.info("Consultant sign-in is not configured.")
+        return
+    with st.form("sign_in"):
+        st.subheader("🔐 Consultant Sign-In")
+        st.caption("Authorised Afriviper analysts only. Sign-ins and scans are logged.")
+        username = st.text_input("Username", max_chars=30) if named else "owner"
+        password = st.text_input("Passphrase" if named else "Consultant Access PIN", type="password", max_chars=200)
+        submitted = st.form_submit_button("Unlock Recon Workspace", type="primary")
+    if st.session_state.pop("expired", False):
+        st.info("Your session expired. Sign in again.")
+    if not submitted:
+        return
+    who = username.strip().lower()[:30]
+    # Counted before checking, so parallel guesses cannot slip past the limit.
+    if not store().take("login", who, 300, per_subject=5, overall=30):
+        st.error("Too many attempts. Try again in 5 minutes.")
+        return
+    result = check_login(who, password)
+    if not result:
+        store().log(who or "-", "sign-in failed")
+        st.error("Sign-in failed. Access denied.")
+        return
+    user, role = result
+    now = time.time()
+    st.session_state.update(user=user, role=role, signed_in_at=now, last_seen=now)
+    store().log(user, "signed in")
+    st.rerun()
+
+
+def current_user():
+    """(user, role) for a live session, else None. Removing an account ends its sessions."""
+    user = st.session_state.get("user")
+    if not user:
+        return None
+    accounts = load_accounts()
+    revoked = bool(accounts) and user not in accounts
+    if revoked or session_expired(st.session_state["signed_in_at"], st.session_state["last_seen"]):
+        st.session_state.clear()
+        st.session_state["expired"] = True
+        return None
+    st.session_state["last_seen"] = time.time()
+    return user, accounts[user]["role"] if accounts else "owner"
 
 
 def sign_in_page():
@@ -897,27 +1130,11 @@ def sign_in_page():
     with check:
         free_check()
     with login:
-        with st.form("sign_in"):
-            st.subheader("🔐 Consultant Sign-In")
-            st.caption("Authorised Afriviper analysts only. Scans are logged.")
-            pin = st.text_input("Consultant Access PIN", type="password")
-            submitted = st.form_submit_button("Unlock Recon Workspace", type="primary")
-        if submitted:
-            failures = failed_pin_times()
-            failures[:] = [t for t in failures if time.time() - t < 300]
-            if len(failures) >= 5:
-                st.error("Too many failed attempts. Portal locked for 5 minutes.")
-            elif (
-                (PORTAL_PIN_HASH and verify_password(pin, PORTAL_PIN_HASH))
-                or (not PORTAL_PIN_HASH and PORTAL_PIN_LEGACY
-                    and hmac.compare_digest(pin.encode(), PORTAL_PIN_LEGACY.encode()))
-            ):
-                st.session_state["authenticated"] = True
-                st.session_state["authenticated_at"] = time.time()
-                st.rerun()
-            else:
-                failures.append(time.time())
-                st.error("Invalid PIN. Access denied.")
+        sign_in_form()
+    st.divider()
+    st.subheader("🤝 Request a consultant-led service")
+    with st.expander("Penetration testing, AI agent audits, compliance readiness and more"):
+        service_request_form()
     st.divider()
     st.subheader("What We Assess")
     for column, (title, text) in zip(st.columns(4), PILLARS):
@@ -978,23 +1195,35 @@ def show_report(report: dict, key: str):
     if report["mentions"]:
         with st.expander("Public mentions to verify (not in the client PDF)"):
             st.caption("Search results can be wrong or concern someone else. Check each before raising it.")
-            st.text("\n\n".join(f"{m['title']}\n{m['url']}" for m in report["mentions"]))
+            st.text("\n\n".join(f"{m['title']}\n{m['url']}\n{m.get('snippet', '')}" for m in report["mentions"]))
 
 
-def workspace():
-    _, right = st.columns([6, 1])
+def workspace(user: str, role: str):
+    left, right = st.columns([6, 1])
+    left.caption(f"Signed in as {user} ({role})")
     if right.button("🔒 Lock Portal"):
         st.session_state.clear()
         st.rerun()
+    if not store().persistent:
+        st.warning("Records are held in memory and are lost when the app restarts. Add DATABASE_URL in Secrets.")
     st.session_state.setdefault("reports", {})
-    review, inbound = st.tabs(["Security review", f"Leads ({len(lead_store())})"])
-    with inbound:
-        leads_tab()
-    with review:
-        review_tab()
+    new = sum(r["status"] == "New" for r in store().requests())
+    labels = ["Security review", "Service requests", "Leads"] + (["Team and activity"] if role == "owner" else [])
+    tabs = st.tabs(labels)
+    if new:
+        left.caption(f"{new} new service request(s)")
+    with tabs[0]:
+        review_tab(user)
+    with tabs[1]:
+        requests_tab(user, role)
+    with tabs[2]:
+        leads_tab(role)
+    if role == "owner":
+        with tabs[3]:
+            team_tab()
 
 
-def review_tab():
+def review_tab(user: str):
     with st.expander("No permission yet? Send this first"):
         st.code(PERMISSION_REQUEST, language=None, wrap_lines=True)
     with st.form("scan"):
@@ -1021,6 +1250,7 @@ def review_tab():
                 try:
                     report = audit(domain, country)
                     st.session_state["reports"][report["domain"]] = report
+                    store().log(user, "reviewed", report["domain"])
                 except (ValueError, OSError) as e:
                     st.error(str(e))
             bar.empty()
@@ -1033,13 +1263,18 @@ def review_tab():
                 outreach_section(report, domain)
 
 
-if not (PORTAL_PIN_HASH or PORTAL_PIN_LEGACY):
-    st.error("Consultant access is disabled: configure PORTAL_PIN_HASH before deployment.")
-    st.stop()
-if not DOMAIN_VERIFICATION_SECRET or len(DOMAIN_VERIFICATION_SECRET) < 32:
-    st.warning("Domain ownership verification is disabled until DOMAIN_VERIFICATION_SECRET is configured.")
+def main():
+    try:
+        store()
+    except Exception:
+        logging.exception("Database unavailable")
+        st.error(f"The portal is temporarily unavailable. Please contact {EMAIL} or {PHONE}.")
+        return
+    who = current_user()
+    if who:
+        workspace(*who)
+    else:
+        sign_in_page()
 
-if st.session_state.get("authenticated"):
-    workspace()
-else:
-    sign_in_page()
+
+main()
